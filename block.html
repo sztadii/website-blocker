@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hold on…</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --background: #f4f4f5;
+      --text: #18181b;
+      --accent: #2563eb;
+      --disabled: #a1a1aa;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --background: #18181b;
+        --text: #f4f4f5;
+      }
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      font: 18px/1.5 -apple-system, system-ui, sans-serif;
+      background: var(--background);
+      color: var(--text);
+    }
+
+    main {
+      max-width: 480px;
+      padding: 24px;
+      text-align: center;
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 28px;
+    }
+
+    p {
+      margin: 0 0 32px;
+      opacity: 0.7;
+    }
+
+    button {
+      padding: 14px 28px;
+      border: 0;
+      border-radius: 12px;
+      font: inherit;
+      background: var(--accent);
+      color: #fff;
+      cursor: pointer;
+    }
+
+    button:disabled {
+      background: var(--disabled);
+      cursor: not-allowed;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="title">Do you really want to open __SITE__?</h1>
+    <p id="description">Was that a reflex? Take a breath. You can just close this tab.</p>
+    <button id="button" disabled>Wait __WAIT__ s</button>
+  </main>
+
+  <script>
+    // The proxy fills in __SITE__, __WAIT__, __MINUTES__ and __UNLOCKED__ before sending this page.
+    const unlocked = __UNLOCKED__;
+    const title = document.getElementById('title');
+    const description = document.getElementById('description');
+    const button = document.getElementById('button');
+
+    if (unlocked) {
+      showUnlocked();
+    } else {
+      startCountdown(__WAIT__);
+    }
+
+    // Just unlocked: say so, then go back to the page the user wanted.
+    function showUnlocked() {
+      title.textContent = 'Opening __SITE__…';
+      description.textContent = 'Unlocked for __MINUTES__ min.';
+      button.hidden = true;
+
+      const back = new URLSearchParams(location.search).get('back');
+      const isLocalPath = back && back.startsWith('/') && !back.startsWith('//');
+      setTimeout(() => (isLocalPath ? location.replace(back) : location.reload()), 2000);
+    }
+
+    // The countdown pauses while the tab is hidden: you have to actually wait here.
+    function startCountdown(secondsLeft) {
+      const timer = setInterval(() => {
+        if (document.hidden) return;
+
+        secondsLeft--;
+        if (secondsLeft > 0) {
+          button.textContent = `Wait ${secondsLeft} s`;
+          return;
+        }
+
+        clearInterval(timer);
+        button.disabled = false;
+        button.textContent = 'Open __SITE__ for __MINUTES__ min';
+      }, 1000);
+
+      button.addEventListener('click', () => {
+        const here = location.pathname + location.search + location.hash;
+        location.href = '/__unlock?back=' + encodeURIComponent(here);
+      });
+    }
+  </script>
+</body>
+</html>
