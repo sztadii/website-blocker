@@ -70,16 +70,27 @@
   </main>
 
   <script>
-    // The proxy fills in __SITE__, __WAIT__, __MINUTES__ and __UNLOCKED__ before sending this page.
+    // The proxy fills in __SITE__, __WAIT__, __MINUTES__, __UNLOCKED__ and __LOCKED_UNTIL__
+    // before sending this page. __LOCKED_UNTIL__ is empty unless we're outside the unlock hours.
     const unlocked = __UNLOCKED__;
+    const lockedUntil = '__LOCKED_UNTIL__';
     const title = document.getElementById('title');
     const description = document.getElementById('description');
     const button = document.getElementById('button');
 
-    if (unlocked) {
+    if (lockedUntil) {
+      showLocked();
+    } else if (unlocked) {
       showUnlocked();
     } else {
       startCountdown(__WAIT__);
+    }
+
+    // Outside the unlock hours: no button, nothing to wait for.
+    function showLocked() {
+      title.textContent = '__SITE__ is blocked until ' + lockedUntil;
+      description.textContent = 'No unlocking right now. You can just close this tab.';
+      button.hidden = true;
     }
 
     // Just unlocked: say so, then go back to the page the user wanted.

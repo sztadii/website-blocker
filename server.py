@@ -1,7 +1,8 @@
 """The local proxy behind the website blocker. launchd starts it, see install.sh.
 
 Every browser request comes through here. Hosts matching blocklist.txt get block.html,
-everything else goes through untouched. Unlocks and title checks live in memory only,
+everything else goes through untouched. Settings come from config.txt; outside UNLOCK_HOURS
+the block page has no unlock button and earlier unlocks stop counting. Unlocks and title checks live in memory only,
 so a restart blocks everything again.
 
 Privacy: nothing about visited sites is written to disk, and the memory holds no site names.
@@ -11,8 +12,8 @@ they expire after minutes, and certificates for blocked sites are made per conne
 Read top to bottom: rules, one request, the blocking decision, the block page, the server.
 The plumbing (HTTP, tunnelling, certificates) is at the end.
 
-  python3 server.py PORT WAIT_SECONDS UNLOCK_MINUTES
-  python3 server.py --check     only report bad rules in blocklist.txt
+  python3 server.py PORT
+  python3 server.py --check     only report bad rules in blocklist.txt and bad settings in config.txt
 """
 import hashlib
 import os
@@ -71,9 +72,64 @@ def load_rules():
 
 
 DOMAINS, HOST_RES, TITLE_RES, ALLOWED = load_rules()
+
+
+# --- Settings from config.txt
+
+def load_config():
+    """Returns {setting: value}, with defaults for missing ones. Warns about unknown lines."""
+    config = {'WAIT_SECONDS': '30', 'UNLOCK_MINUTES': '10', 'UNLOCK_HOURS': ''}
+    for line in read('config.txt').splitlines():
+        line = line.split('#', 1)[0].strip()
+        if not line:
+            continue
+        name, sep, value = line.partition('=')
+        name = name.strip().upper()
+        if sep and name in config:
+            config[name] = value.strip()
+        else:
+            warn(f'unknown setting in config.txt: {line}')
+    return config
+
+
+def parse_hours(text):
+    """'13:00-22:00, 23:00-01:00' -> [(780, 1320), (1380, 60)] in minutes after midnight."""
+    ranges = []
+    for part in filter(None, (part.strip() for part in text.split(','))):
+        match = re.fullmatch(r'(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})', part)
+        hours = [int(n) for n in match.groups()] if match else []
+        if not hours or hours[0] > 23 or hours[2] > 24 or hours[1] > 59 or hours[3] > 59:
+            sys.exit(f'bad UNLOCK_HOURS range in config.txt: {part}')
+        ranges.append((hours[0] * 60 + hours[1], hours[2] * 60 + hours[3]))
+    return ranges
+
+
+def number(name):
+    value = CONFIG[name]
+    if not value.isdigit():
+        sys.exit(f'{name} in config.txt must be a whole number, not: {value}')
+    return int(value)
+
+
+CONFIG = load_config()
+WAIT, MINUTES = number('WAIT_SECONDS'), number('UNLOCK_MINUTES')
+UNLOCK_HOURS = parse_hours(CONFIG['UNLOCK_HOURS'])
 if sys.argv[1:] == ['--check']:
     sys.exit(0)
-PORT, WAIT, MINUTES = (int(arg) for arg in sys.argv[1:4])
+PORT = int(sys.argv[1])
+
+
+def locked_until():
+    """Outside UNLOCK_HOURS: when the button works again ('13:00'). Inside them, or with none: None."""
+    if not UNLOCK_HOURS:
+        return None
+    now = time.localtime()
+    minute = now.tm_hour * 60 + now.tm_min
+    for start, end in UNLOCK_HOURS:
+        if start <= minute < end if start <= end else (minute >= start or minute < end):
+            return None
+    start = min(UNLOCK_HOURS, key=lambda hours: (hours[0] - minute) % 1440)[0]
+    return f'{start // 60:02}:{start % 60:02}'
 
 # --- State, in memory only, without site names (see fingerprint)
 unlocked = {}   # fingerprint(key) -> expiry time
@@ -136,7 +192,10 @@ def under(host, domain):
 
 
 def is_unlocked(host):
-    """True if host or a domain above it is unlocked: www.youtube.com, youtube.com, com."""
+    """True if host or a domain above it is unlocked: www.youtube.com, youtube.com, com.
+    Outside UNLOCK_HOURS nothing is unlocked, not even what was unlocked just before."""
+    if locked_until():
+        return False
     parts = host.split('.')
     parents = ('.'.join(parts[i:]) for i in range(len(parts)))
     return any(unlocked.get(fingerprint(name), 0) > time.time() for name in parents)
@@ -157,11 +216,13 @@ def blocked_by_title(host, port):
 # --- The block page
 
 def show_block_page(sock, key, path):
-    if path.startswith('/__unlock'):
+    until = locked_until()
+    if path.startswith('/__unlock') and not until:
         unlocked[fingerprint(key)] = time.time() + MINUTES * 60
     html = read('block.html')
     for placeholder, value in {'__SITE__': key, '__WAIT__': str(WAIT), '__MINUTES__': str(MINUTES),
-                               '__UNLOCKED__': 'true' if is_unlocked(key) else 'false'}.items():
+                               '__UNLOCKED__': 'true' if is_unlocked(key) else 'false',
+                               '__LOCKED_UNTIL__': until or ''}.items():
         html = html.replace(placeholder, value)
     respond(sock, '200 OK', 'text/html; charset=utf-8', html)
 
