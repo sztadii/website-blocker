@@ -4,18 +4,23 @@ Every browser request comes through here. Hosts matching blocklist.txt get block
 everything else goes through untouched. Unlocks and title checks live in memory only,
 so a restart blocks everything again.
 
+Privacy: nothing about visited sites is written to disk, and the memory holds no site names.
+Unlocks and title verdicts are keyed by a keyed hash of the host (the key is random per run),
+they expire after minutes, and certificates for blocked sites are made per connection and dropped.
+
 Read top to bottom: rules, one request, the blocking decision, the block page, the server.
 The plumbing (HTTP, tunnelling, certificates) is at the end.
 
   python3 server.py PORT WAIT_SECONDS UNLOCK_MINUTES
   python3 server.py --check     only report bad rules in blocklist.txt
 """
+import hashlib
 import os
-import random
 import re
 import selectors
 import socket
 import socketserver
+import secrets
 import ssl
 import subprocess
 import sys
@@ -25,7 +30,7 @@ import urllib.request
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 OPENSSL = '/usr/bin/openssl'
-TITLE_TTL = 3600   # how long a title verdict is remembered (in seconds)
+TITLE_TTL = 600   # how long a title verdict is remembered (in seconds)
 USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15'
 CONNECTION_ESTABLISHED = b'HTTP/1.1 200 Connection established\r\n\r\n'
 
@@ -70,10 +75,15 @@ if sys.argv[1:] == ['--check']:
     sys.exit(0)
 PORT, WAIT, MINUTES = (int(arg) for arg in sys.argv[1:4])
 
-# --- State, in memory only
-unlocked = {}       # key -> expiry time
-titles = {}         # host -> (blocked?, expiry time)
-tls_contexts = {}   # host -> SSL context with our certificate for it
+# --- State, in memory only, without site names (see fingerprint)
+unlocked = {}   # fingerprint(key) -> expiry time
+titles = {}     # fingerprint(host) -> (blocked?, expiry time)
+FINGERPRINT_KEY = secrets.token_bytes(32)   # random per run, never leaves this process
+
+
+def fingerprint(name):
+    """A keyed hash of a host name: lets us recognise a host without keeping its name."""
+    return hashlib.blake2b(name.encode(), key=FINGERPRINT_KEY, digest_size=16).digest()
 
 
 # --- One browser request
@@ -126,19 +136,21 @@ def under(host, domain):
 
 
 def is_unlocked(host):
-    now = time.time()
-    return any(under(host, key) and expiry > now for key, expiry in list(unlocked.items()))
+    """True if host or a domain above it is unlocked: www.youtube.com, youtube.com, com."""
+    parts = host.split('.')
+    parents = ('.'.join(parts[i:]) for i in range(len(parts)))
+    return any(unlocked.get(fingerprint(name), 0) > time.time() for name in parents)
 
 
 def blocked_by_title(host, port):
     if not TITLE_RES or port not in (80, 443):
         return False
-    cached = titles.get(host)
+    cached = titles.get(fingerprint(host))
     if cached and cached[1] > time.time():
         return cached[0]
     title = fetch_title(f'{"https" if port == 443 else "http"}://{host}/')
     blocked = any(regex.search(title) for regex in TITLE_RES)
-    titles[host] = (blocked, time.time() + TITLE_TTL)
+    titles[fingerprint(host)] = (blocked, time.time() + TITLE_TTL)
     return blocked
 
 
@@ -146,7 +158,7 @@ def blocked_by_title(host, port):
 
 def show_block_page(sock, key, path):
     if path.startswith('/__unlock'):
-        unlocked[key] = time.time() + MINUTES * 60
+        unlocked[fingerprint(key)] = time.time() + MINUTES * 60
     html = read('block.html')
     for placeholder, value in {'__SITE__': key, '__WAIT__': str(WAIT), '__MINUTES__': str(MINUTES),
                                '__UNLOCKED__': 'true' if is_unlocked(key) else 'false'}.items():
@@ -156,10 +168,9 @@ def show_block_page(sock, key, path):
 
 def show_block_page_over_https(client, host, key):
     """Pretends to be the site, with a certificate from our local CA, to answer with the block page."""
-    if host not in tls_contexts:
-        tls_contexts[host] = tls_server_context(host)
+    context = tls_server_context(host)
     client.sendall(CONNECTION_ESTABLISHED)
-    client = tls_contexts[host].wrap_socket(client, server_side=True)
+    client = context.wrap_socket(client, server_side=True)
     head, _ = read_head(client)
     request = re.match(r'\S+ (\S+)', head or '')
     if request:
@@ -191,6 +202,10 @@ class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     request_queue_size = 256
     last_cleanup = 0
+
+    def handle_error(self, request, client_address):
+        # Only the kind of error: its message or traceback could name the site (e.g. openssl's /CN=host).
+        warn(f'request failed: {type(sys.exc_info()[1]).__name__}')
 
     def service_actions(self):   # runs between requests: forget expired entries once a minute
         now = time.time()
@@ -295,18 +310,21 @@ def fetch_title(url):
 
 
 def tls_server_context(host):
-    """Returns an SSL context with a certificate for host, signed by our local CA.
-    Python can't make certificates, so macOS's openssl does it."""
-    with tempfile.TemporaryDirectory() as tmp:   # private (0700) and deleted right after
+    """Returns an SSL context with a fresh certificate for host, signed by our local CA.
+    Python can't make certificates, so macOS's openssl does it. An EC key takes milliseconds,
+    so nothing is cached: no list of blocked sites builds up in memory."""
+    with tempfile.TemporaryDirectory() as tmp:   # private (0700), gone a few milliseconds later
         key, ext, cert = (os.path.join(tmp, name) for name in ('leaf.key', 'ext.cnf', 'leaf.pem'))
         with open(ext, 'w') as f:
             f.write(f'subjectAltName=DNS:{host}\nextendedKeyUsage=serverAuth\n'
-                    'keyUsage=critical,digitalSignature,keyEncipherment\nbasicConstraints=CA:FALSE\n')
-        csr = subprocess.run([OPENSSL, 'req', '-new', '-newkey', 'rsa:2048', '-nodes', '-keyout', key,
-                              '-subj', f'/CN={host}'], capture_output=True, check=True).stdout
+                    'keyUsage=critical,digitalSignature\nbasicConstraints=CA:FALSE\n')
+        subprocess.run([OPENSSL, 'ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', key],
+                       capture_output=True, check=True)
+        csr = subprocess.run([OPENSSL, 'req', '-new', '-key', key, '-subj', f'/CN={host}'],
+                             capture_output=True, check=True).stdout
         subprocess.run([OPENSSL, 'x509', '-req', '-days', '30', '-extfile', ext, '-out', cert,
                         '-CA', os.path.join(DIR, 'ca.pem'), '-CAkey', os.path.join(DIR, 'ca.key'),
-                        '-set_serial', str(random.randrange(2 ** 31))],
+                        '-set_serial', str(secrets.randbelow(2 ** 31))],
                        input=csr, capture_output=True, check=True)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)

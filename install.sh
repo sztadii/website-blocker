@@ -5,7 +5,7 @@
 #
 # How: every network service gets a PAC file that sends browser traffic through a tiny local
 # proxy. The proxy tunnels everything untouched, except hosts matching blocklist.txt: those get
-# block.html instead. Nothing is written to disk; title checks and unlocks live in memory only.
+# block.html instead. Nothing about visited sites is written to disk or kept in memory by name.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
@@ -27,6 +27,7 @@ PYTHON="$(/usr/bin/python3 -c 'import sys; print(sys.executable)' 2>/dev/null)" 
 mkdir -p "$DIR"
 cp "$SRC/server.py" "$SRC/block.html" "$SRC/blocklist.txt" "$DIR/"
 cd "$DIR"
+chown nobody blocklist.txt && chmod 400 blocklist.txt   # what you block is private too
 
 # --- Local CA: the proxy signs a certificate on the fly for each blocked host to show block.html.
 printf '[req]\ndistinguished_name=dn\n[dn]\n[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n' > ca.cnf
